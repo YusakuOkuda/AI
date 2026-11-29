@@ -67,6 +67,7 @@ def main() -> int:
             self._map_root = None
             self._map_hud = None
             self._solids = []
+            self._mannequins = []
             self.accept("escape", self.go_back)
             self.accept("f11", self.toggle_fullscreen)
             self.accept("window-event", self.on_window_event)
@@ -284,10 +285,12 @@ def main() -> int:
             self._yaw = 0.0
             self._pitch = 0.0
             self._vertical_speed = 0.0
+            self._solids.clear()
+            self._mannequins.clear()
             self._map_root = self.render.attachNewNode("warehouse-preview")
             self._make_warehouse()
             self.camera.reparentTo(self._map_root)
-            self.camera.setPos(0, -13, 1.72)
+            self.camera.setPos(-1.7, -22, 1.72)
             self.camera.setHpr(0, 0, 0)
             self._map_hud = OnscreenText(
                 text="WASD move   SHIFT sprint   CTRL crouch   SPACE jump\nMouse look   ESC return to lobby",
@@ -335,9 +338,32 @@ def main() -> int:
             # Pallet stacks add low cover beside the main aisles.
             for x, y in [(-2.2, -13), (2.2, 13), (-8.2, 7), (8.2, -7)]:
                 self._box("crate stack", (x, y, 0.72), (0.85, 0.85, 0.72), (0.43, 0.29, 0.16, 1))
+            self._make_mannequin("Aoi", "Blue", (1.5, -22))
+            self._make_mannequin("Ren", "Red", (-1.5, 22))
+            self._make_mannequin("Mika", "Red", (1.5, 22))
             self._map_root.flattenStrong()
 
-        def _box(self, name, pos, half_extents, color) -> None:
+        def _make_mannequin(self, name: str, team: str, position: tuple[float, float]) -> None:
+            x, y = position
+            color = (0.18, 0.42, 0.90, 1) if team == "Blue" else (0.82, 0.20, 0.18, 1)
+            trim = (0.76, 0.84, 0.91, 1)
+            self._box(f"{team} torso", (x, y, 1.22), (0.34, 0.23, 0.48), color, solid=False)
+            self._box(f"{team} head", (x, y, 1.93), (0.24, 0.23, 0.25), trim, solid=False)
+            self._box(f"{team} left arm", (x - 0.45, y, 1.23), (0.13, 0.20, 0.42), color, solid=False)
+            self._box(f"{team} right arm", (x + 0.45, y, 1.23), (0.13, 0.20, 0.42), color, solid=False)
+            self._box(f"{team} left leg", (x - 0.18, y, 0.43), (0.14, 0.19, 0.40), (0.16, 0.19, 0.23, 1), solid=False)
+            self._box(f"{team} right leg", (x + 0.18, y, 0.43), (0.14, 0.19, 0.40), (0.16, 0.19, 0.23, 1), solid=False)
+            name_node = TextNode(f"name-{name}")
+            name_node.setText(name)
+            name_node.setTextColor(0.90, 0.96, 1, 1)
+            name_node.setAlign(TextNode.ACenter)
+            name_path = self._map_root.attachNewNode(name_node)
+            name_path.setPos(x, y, 2.48)
+            name_path.setScale(0.42)
+            name_path.setBillboardPointEye()
+            self._mannequins.append((x, y, name_path))
+
+        def _box(self, name, pos, half_extents, color, solid: bool = True) -> None:
             vertex_data = GeomVertexData(name, GeomVertexFormat.getV3c4(), Geom.UHStatic)
             vertices = GeomVertexWriter(vertex_data, "vertex")
             colors = GeomVertexWriter(vertex_data, "color")
@@ -368,8 +394,9 @@ def main() -> int:
             model.setColor(*color)
             model.setColorScale(1, 1, 1, 1)
             model.setTwoSided(True)
-            model.setTag("solid", "1")
-            if name not in ("concrete floor", "ceiling"):
+            if solid:
+                model.setTag("solid", "1")
+            if solid and name not in ("concrete floor", "ceiling"):
                 self._solids.append((pos[0], pos[1], half_extents[0], half_extents[1], pos[2], half_extents[2]))
 
         def _pointer_center(self) -> None:
@@ -429,6 +456,9 @@ def main() -> int:
                 if abs(x - cx) < sx + radius and abs(y - cy) < sy + radius:
                     if cz - sz < 2.0 and cz + sz > 0:
                         return False
+            for cx, cy, _nameplate in self._mannequins:
+                if (x - cx) ** 2 + (y - cy) ** 2 < (radius + 0.40) ** 2:
+                    return False
             return True
 
         def exit_map_preview(self) -> None:
@@ -441,6 +471,7 @@ def main() -> int:
                 self._map_root.removeNode()
                 self._map_root = None
             self._solids.clear()
+            self._mannequins.clear()
             self.camera.reparentTo(self.render)
             self.camera.setPos(0, 0, 0)
             props = WindowProperties()
