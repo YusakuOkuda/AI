@@ -63,6 +63,31 @@ class NetworkingTests(unittest.TestCase):
         self.assertTrue(self.room.engine.draw)
         self.assertEqual(self.room.engine.finish_reason, "target_kills")
 
+    def test_server_fov_and_occlusion_filter_enemy_numbers(self):
+        guest = LANClient("127.0.0.1", self.room.address[1])
+        guest.join("Guest", "Red")
+        self.host.request("start")
+        visible = self.room._visible_enemies(self.room.host_id)
+        self.assertIn(next(p.player_id for p in self.room.engine.players.values()
+                           if p.team is Team.RED), visible)
+        red = next(p for p in self.room.engine.players.values() if p.team is Team.RED)
+        red.x, red.y = 0.0, 22.0
+        self.assertNotIn(red.player_id, self.room._visible_enemies(self.room.host_id))
+
+    def test_server_rejects_movement_through_walls_and_teleports(self):
+        guest = LANClient("127.0.0.1", self.room.address[1])
+        guest.join("Guest", "Red")
+        self.host.request("start")
+        player = self.room.engine.players[self.room.host_id]
+        player.x = -9.0
+        player.last_position_at = __import__("time").monotonic()
+        blocked = self.host.request("sync", x=-9.3, y=-22, z=1.72,
+                                    heading=0, pitch=0, crouched=False, sprinting=False)
+        self.assertFalse(blocked["accepted"])
+        teleport = self.host.request("sync", x=8, y=20, z=1.72,
+                                     heading=0, pitch=0, crouched=False, sprinting=False)
+        self.assertFalse(teleport["accepted"])
+
 
 if __name__ == "__main__":
     unittest.main()

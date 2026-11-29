@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import secrets
 import socket
 import socketserver
@@ -13,10 +14,12 @@ import logging
 from typing import Any
 
 from game_rules import InputEvent, MatchConfig, MatchEngine, Phase, Team, allocate_display_name
+from map_layout import SOLID_AABBS, position_blocked, segment_intersects_box
 
 MAX_MESSAGE_BYTES = 16 * 1024
 DEFAULT_PORT = 47653
 DISCOVERY_PORT = 47654
+CLIENT_TIMEOUT_SECONDS = 6.0
 LOGGER = logging.getLogger(__name__)
 
 
@@ -33,10 +36,12 @@ class RoomService:
         self._input_batch_active = False
         self.ready: dict[str, bool] = {}
         self.tokens: dict[str, str] = {}
+        self.last_seen: dict[str, float] = {}
         self.host_id = uuid.uuid4().hex
         self.host_token = secrets.token_urlsafe(32)
         self.engine.add_player(self.host_id, host_name, Team.BLUE)
         self.tokens[self.host_token] = self.host_id
+        self.last_seen[self.host_id] = time.monotonic()
         self.ready[self.host_id] = False
         server_type, handler_type = self._make_server_type()
         self.server = server_type((bind_host, port), handler_type)
@@ -135,13 +140,51 @@ class RoomService:
             return self._dispatch_input(request)
         with self.lock:
             now = time.monotonic()
+            self._prune_stale_players(now)
             self.engine.tick(now)
             if command == "join":
                 return self._join(request)
             player_id = self._authenticate(request.get("token"))
             if command == "snapshot":
-                return {"snapshot": self.engine.public_snapshot(player_id, set()),
+                visible = self._visible_enemies(player_id) if self.engine.phase is Phase.PLAYING else set()
+                return {"snapshot": self.engine.public_snapshot(player_id, visible),
                         "ready": dict(self.ready), "room_code": self.room_code}
+            if command == "sync":
+                player = self.engine.players[player_id]
+                if self.engine.phase is not Phase.PLAYING or not player.alive:
+                    visible = self._visible_enemies(player_id) if self.engine.phase is Phase.PLAYING else set()
+                    return {"accepted": False, "snapshot": self.engine.public_snapshot(player_id, visible)}
+                try:
+                    x, y, z = (float(request[key]) for key in ("x", "y", "z"))
+                    heading = float(request["heading"]) % 360.0
+                    pitch = max(-75.0, min(75.0, float(request["pitch"])))
+                    crouched = request.get("crouched", False)
+                    sprinting = request.get("sprinting", False)
+                    values = (x, y, z, heading, pitch)
+                    if not all(math.isfinite(value) for value in values) or type(crouched) is not bool or type(sprinting) is not bool:
+                        raise ValueError
+                except (KeyError, TypeError, ValueError):
+                    raise ValueError("invalid player state")
+                elapsed = min(0.25, max(0.02, now - player.last_position_at))
+                max_speed = 9.0 if sprinting and not crouched else 3.2 if crouched else 5.6
+                allowed_distance = max_speed * elapsed + 0.5
+                if math.hypot(x - player.x, y - player.y) > allowed_distance:
+                    return self._sync_rejected(player_id)
+                if abs(z - player.z) > 7.0 * elapsed + 0.55 or not 0.95 <= z <= 3.3:
+                    return self._sync_rejected(player_id)
+                if position_blocked(x, y, z, crouched):
+                    return self._sync_rejected(player_id)
+                for other in self.engine.players.values():
+                    if other.player_id == player_id or not other.connected or not other.alive:
+                        continue
+                    if abs(z - other.z) < 1.5 and math.hypot(x - other.x, y - other.y) < 0.84:
+                        return self._sync_rejected(player_id)
+                player.x, player.y, player.z = x, y, z
+                player.heading, player.pitch = heading, pitch
+                player.crouched = crouched
+                player.last_position_at = now
+                visible = self._visible_enemies(player_id)
+                return {"accepted": True, "snapshot": self.engine.public_snapshot(player_id, visible)}
             if command == "set_team":
                 target_id = request.get("player_id", player_id)
                 if target_id != player_id and player_id != self.host_id:
@@ -176,6 +219,7 @@ class RoomService:
             raise ValueError("value must be a short string")
         with self.lock:
             now = time.monotonic()
+            self._prune_stale_players(now)
             self.engine.tick(now)
             player_id = self._authenticate(request.get("token"))
         item = {"event": InputEvent(player_id, value), "ready": threading.Event(), "outcome": None}
@@ -221,6 +265,7 @@ class RoomService:
         player = self.engine.add_player(player_id, display_name, team)
         token = secrets.token_urlsafe(32)
         self.tokens[token] = player_id
+        self.last_seen[player_id] = time.monotonic()
         self.ready[player_id] = False
         return {"token": token, "player_id": player.player_id,
                 "display_name": player.display_name, "team": player.team.value}
@@ -232,7 +277,53 @@ class RoomService:
         player = self.engine.players.get(player_id) if player_id else None
         if player is None or not player.connected:
             raise ValueError("invalid_token")
+        self.last_seen[player_id] = time.monotonic()
         return player_id
+
+    def _prune_stale_players(self, now: float) -> None:
+        for player_id, last_seen in list(self.last_seen.items()):
+            if now - last_seen <= CLIENT_TIMEOUT_SECONDS:
+                continue
+            player = self.engine.players.get(player_id)
+            if player is None or not player.connected:
+                continue
+            self.engine.disconnect(player_id, now)
+            self.ready.pop(player_id, None)
+            self.last_seen.pop(player_id, None)
+            if player_id == self.host_id:
+                self.engine.phase = Phase.CLOSED
+
+    def _sync_rejected(self, player_id: str) -> dict[str, Any]:
+        visible = self._visible_enemies(player_id)
+        return {"accepted": False, "snapshot": self.engine.public_snapshot(player_id, visible)}
+
+    def _visible_enemies(self, viewer_id: str) -> set[str]:
+        viewer = self.engine.players.get(viewer_id)
+        if viewer is None or not viewer.alive:
+            return set()
+        visible: set[str] = set()
+        for target in self.engine.players.values():
+            if not target.connected or not target.alive or target.team is viewer.team:
+                continue
+            dx, dy = target.x - viewer.x, target.y - viewer.y
+            horizontal = math.hypot(dx, dy)
+            if horizontal < 0.01:
+                visible.add(target.player_id)
+                continue
+            direction = math.degrees(math.atan2(dx, dy))
+            yaw_delta = (direction - viewer.heading + 180.0) % 360.0 - 180.0
+            if abs(yaw_delta) > 55.0:
+                continue
+            target_eye = target.z + (0.12 if target.crouched else 0.25)
+            vertical_angle = math.degrees(math.atan2(target_eye - viewer.z, horizontal))
+            if abs(vertical_angle - viewer.pitch) > 40.0:
+                continue
+            start = (viewer.x, viewer.y, viewer.z)
+            end = (target.x, target.y, target_eye)
+            if any(segment_intersects_box(start, end, box) for box in SOLID_AABBS):
+                continue
+            visible.add(target.player_id)
+        return visible
 
 
 class LANClient:

@@ -55,26 +55,6 @@ def allocate_display_name(requested: str, existing_names: Iterable[str]) -> str:
         index += 1
 
 
-def allocate_display_name(requested: str, existing_names: Iterable[str]) -> str:
-    """Apply the room's case-sensitive duplicate-name and automatic-name rules."""
-    used = set(existing_names)
-    base = requested.strip()
-    if not base:
-        index = 1
-        while f"Player{index}" in used:
-            index += 1
-        return f"Player{index}"
-    if base not in used:
-        return base[:20]
-    index = 2
-    while True:
-        suffix = f" ({index})"
-        candidate = f"{base[:20-len(suffix)]}{suffix}"
-        if candidate not in used:
-            return candidate
-        index += 1
-
-
 @dataclass(frozen=True)
 class MatchConfig:
     max_players: int = 8
@@ -120,6 +100,13 @@ class Player:
     penalty_until: float = 0.0
     respawn_at: float | None = None
     invulnerable_until: float = 0.0
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 1.72
+    heading: float = 0.0
+    pitch: float = 0.0
+    last_position_at: float = 0.0
+    crouched: bool = False
 
 
 @dataclass(frozen=True)
@@ -190,9 +177,22 @@ class MatchEngine:
         self.phase = Phase.PLAYING
         self.started_at = timestamp
         self.ends_at = timestamp + self.config.time_limit_seconds
+        spawn_indices = {Team.BLUE: 0, Team.RED: 0}
         for player in self.players.values():
             if player.connected:
                 player.alive = True
+                index = spawn_indices[player.team]
+                spawn_indices[player.team] += 1
+                offsets = ((-1.7, -22), (1.7, -22), (-1.7, -19), (1.7, -19))
+                player.x, player.y = offsets[index]
+                if player.team is Team.RED:
+                    player.y = -player.y
+                    player.heading = 180.0
+                else:
+                    player.heading = 0.0
+                player.z = 1.72
+                player.pitch = 0.0
+                player.last_position_at = timestamp
         self.event_log.append({"type": "started", "at": timestamp})
 
     def submit(self, event: InputEvent, now: float | None = None) -> InputOutcome:
@@ -203,9 +203,6 @@ class MatchEngine:
         timestamp = time.monotonic() if now is None else now
         outcomes: list[InputOutcome] = []
         if self.phase is not Phase.PLAYING:
-            return [InputOutcome(e.player_id, InputResult.NOT_PLAYING) for e in events]
-        if self.ends_at is not None and timestamp > self.ends_at:
-            self._check_finish(timestamp)
             return [InputOutcome(e.player_id, InputResult.NOT_PLAYING) for e in events]
         if self.ends_at is not None and timestamp > self.ends_at:
             self._check_finish(timestamp)
@@ -272,6 +269,9 @@ class MatchEngine:
                 player.number = self._choose_number(player, avoid_previous=True)
                 player.respawn_at = None
                 player.invulnerable_until = timestamp + self.config.invulnerability_seconds
+                player.x, player.y = ((-1.7, -22) if player.team is Team.BLUE else (-1.7, 22))
+                player.z = 1.72
+                player.last_position_at = timestamp
                 self.event_log.append({"type": "respawn", "player_id": player.player_id,
                                        "number": player.number})
                 respawned.append(player.player_id)
@@ -314,11 +314,15 @@ class MatchEngine:
         visible = self.visible_enemy_numbers(viewer_id, visible_enemy_ids or set()) if viewer_id else {}
         return {
             "phase": self.phase.value,
+            "number_digits": self.config.digits,
             "score": {team.value: self.score[team] for team in Team},
             "remaining": max(0, int((self.ends_at or 0) - time.monotonic())) if self.phase is Phase.PLAYING else 0,
             "players": [
                 {"id": p.player_id, "name": p.display_name, "team": p.team.value,
                  "alive": p.alive, "kills": p.kills, "deaths": p.deaths,
+                 "x": p.x, "y": p.y, "z": p.z, "heading": p.heading,
+                 "pitch": p.pitch, "crouched": p.crouched,
+                 "respawn_in": max(0.0, p.respawn_at - time.monotonic()) if p.respawn_at else 0.0,
                  "visible_number": visible.get(p.player_id)}
                 for p in self.players.values() if p.connected
             ],

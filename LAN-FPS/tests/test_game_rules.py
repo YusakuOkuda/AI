@@ -100,8 +100,9 @@ class MatchRulesTests(unittest.TestCase):
         self.assertTrue(all(p["visible_number"] is None for p in hidden["players"]))
         visible = engine.public_snapshot("b", {"r"})
         red_record = next(p for p in visible["players"] if p["id"] == "r")
+        blue_record = next(p for p in visible["players"] if p["id"] == "b")
         self.assertEqual(red_record["visible_number"], red.number)
-        self.assertNotEqual(blue.number, red_record["visible_number"])
+        self.assertIsNone(blue_record["visible_number"])
 
     def test_name_suffix_and_auto_name_reuse(self):
         self.assertEqual(allocate_display_name("Pilot", ["Pilot"]), "Pilot (2)")

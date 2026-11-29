@@ -68,6 +68,15 @@ def main() -> int:
             self._player_height = 1.75
             self._map_root = None
             self._map_hud = None
+            self._input_hud = None
+            self._score_hud = None
+            self._reticle = None
+            self._network_match = False
+            self._network_accumulator = 0.0
+            self._digit_buffer = ""
+            self._input_feedback_until = 0.0
+            self._remote_avatars = {}
+            self._network_snapshot = None
             self._solids = []
             self._mannequins = []
             self.room_service = None
@@ -77,13 +86,17 @@ def main() -> int:
             self._last_room_signature = None
             self._network_error = ""
             self._next_room_poll = 0.0
-            self.accept("escape", self.go_back)
+            self.accept("escape", self.handle_escape)
             self.accept("f11", self.toggle_fullscreen)
             self.accept("window-event", self.on_window_event)
             for key in ("w", "a", "s", "d", "shift", "control"):
                 self.accept(key, self.set_movement, [key, True])
                 self.accept(f"{key}-up", self.set_movement, [key, False])
             self.accept("space", self.jump)
+            self.accept("enter", self.submit_number)
+            self.accept("backspace", self.backspace_number)
+            for digit in "0123456789":
+                self.accept(digit, self.type_digit, [digit])
             self.taskMgr.add(self.poll_network, "network-room-poll")
             self.show_title()
 
@@ -367,8 +380,97 @@ def main() -> int:
             self.screen = "server_match"
             self.new_panel("MATCH RULES ACTIVE", "Host server started the authoritative match state")
             self.label(f"BLUE  {snapshot['score']['Blue']}     :     {snapshot['score']['Red']}  RED", 0.14, 0.052, self.BLUE)
-            self.label("Movement and combat are not yet connected to the match server.", -0.05, 0.027, self.MUTED)
+            self.label("Enter the warehouse to play the networked match.", -0.05, 0.027, self.MUTED)
+            self.button("ENTER MATCH MAP", -0.25, self.enter_map_preview)
             self.button("CLOSE ROOM / RETURN TO TITLE", -0.43, self.show_title)
+
+        def handle_escape(self) -> None:
+            if self.screen == "map" and self._digit_buffer:
+                self._digit_buffer = ""
+                if self._input_hud:
+                    self._input_hud.setText("")
+                return
+            self.go_back()
+
+        def type_digit(self, digit: str) -> None:
+            if self.screen != "map" or not self._network_match or not self._network_snapshot:
+                return
+            limit = self._network_snapshot.get("number_digits", 3)
+            if len(self._digit_buffer) < limit:
+                self._digit_buffer += digit
+                self._input_hud.setText(f"TARGET NUMBER: {self._digit_buffer}")
+
+        def backspace_number(self) -> None:
+            if self.screen == "map" and self._digit_buffer:
+                self._digit_buffer = self._digit_buffer[:-1]
+                self._input_hud.setText(f"TARGET NUMBER: {self._digit_buffer}" if self._digit_buffer else "")
+
+        def submit_number(self) -> None:
+            if self.screen != "map" or not self._network_match:
+                return
+            value = self._digit_buffer
+            self._digit_buffer = ""
+            self._input_hud.setText("")
+            try:
+                result = self.net_client.request("input", value=value)
+                outcome = result["result"].replace("_", " ").upper()
+                if result.get("target_id"):
+                    target = next((p["name"] for p in self._network_snapshot["players"]
+                                   if p["id"] == result["target_id"]), "opponent")
+                    outcome = f"ELIMINATED {target}"
+                self._input_hud.setText(outcome)
+                self._input_feedback_until = time.monotonic() + 1.4
+                self._network_snapshot = self.net_client.request("snapshot")["snapshot"]
+                self._apply_network_snapshot(self._network_snapshot)
+                if self._network_snapshot["phase"] == "finished":
+                    snapshot = self._network_snapshot
+                    self.exit_map_preview()
+                    self.show_server_result(snapshot)
+            except (OSError, RuntimeError) as exc:
+                self._input_hud.setText(f"NETWORK ERROR: {str(exc)[:40]}")
+                self._input_feedback_until = time.monotonic() + 2.0
+
+        def _apply_network_snapshot(self, snapshot) -> None:
+            if not snapshot or not self._map_root:
+                return
+            self._network_snapshot = snapshot
+            players = snapshot.get("players", [])
+            by_id = {p["id"]: p for p in players if p["id"] != self.player_id}
+            for player_id, player in by_id.items():
+                avatar = self._remote_avatars.get(player_id)
+                if avatar is None:
+                    avatar = self._make_mannequin(player["name"], player["team"],
+                                                  (player["x"], player["y"]), player_id,
+                                                  heading=player.get("heading", 0),
+                                                  alive=player["alive"])
+                    self._remote_avatars[player_id] = avatar
+                avatar["root"].setPos(player["x"], player["y"], 0)
+                avatar["root"].setH(player.get("heading", 0))
+                avatar["position"] = (player["x"], player["y"])
+                avatar["alive"] = player["alive"]
+                avatar["root"].clearColorScale() if player["alive"] else avatar["root"].setColorScale(0.45, 0.45, 0.48, 0.72)
+                number = player.get("visible_number")
+                if number is not None and player["alive"]:
+                    avatar["number"].node().setText(str(number))
+                    avatar["number"].show()
+                else:
+                    avatar["number"].hide()
+            for stale_id in set(self._remote_avatars) - set(by_id):
+                self._remote_avatars.pop(stale_id)["root"].removeNode()
+            if self._score_hud:
+                score = snapshot.get("score", {})
+                self._score_hud.setText(f"BLUE  {score.get('Blue', 0)}  :  {score.get('Red', 0)}  RED")
+            if self._map_hud:
+                own = next((p for p in players if p["id"] == self.player_id), None)
+                if own and not own["alive"]:
+                    self._movement.clear()
+                    self._digit_buffer = ""
+                    if self._input_hud:
+                        self._input_hud.setText("")
+                    self._map_hud.setText(f"ELIMINATED  |  RESPAWNING IN {own.get('respawn_in', 0):.1f}s\nESC returns to match lobby")
+                else:
+                    remaining = snapshot.get("remaining", 0)
+                    self._map_hud.setText(f"WASD move   SHIFT sprint   CTRL crouch   SPACE jump\nType target number, ENTER confirm, BACKSPACE edit, ESC cancel\nMouse look   TIME {remaining // 60:02d}:{remaining % 60:02d}")
 
         def poll_network(self, task):
             now = time.monotonic()
@@ -418,16 +520,44 @@ def main() -> int:
             self._vertical_speed = 0.0
             self._solids.clear()
             self._mannequins.clear()
+            self._remote_avatars.clear()
             self._map_root = self.render.attachNewNode("warehouse-preview")
+            self._network_match = False
+            initial_snapshot = None
+            if self.net_client and self.screen == "map":
+                try:
+                    candidate = self.net_client.request("snapshot")["snapshot"]
+                    self._network_match = candidate["phase"] == "playing"
+                    initial_snapshot = candidate if self._network_match else None
+                except (OSError, RuntimeError):
+                    self._network_match = False
             self._make_warehouse()
             self.camera.reparentTo(self._map_root)
-            self.camera.setPos(-1.7, -22, 1.72)
-            self.camera.setHpr(0, 0, 0)
+            if initial_snapshot:
+                self._network_snapshot = initial_snapshot
+                own = next((p for p in initial_snapshot["players"] if p["id"] == self.player_id), None)
+                if own:
+                    self.camera.setPos(own["x"], own["y"], own["z"])
+                    self._yaw, self._pitch = own["heading"], own["pitch"]
+                self._apply_network_snapshot(initial_snapshot)
+            else:
+                self.camera.setPos(-1.7, -22, 1.72)
+            self.camera.setHpr(self._yaw, self._pitch, 0)
+            self.camLens.setFov(110, 80)
             self._map_hud = OnscreenText(
-                text="WASD move   SHIFT sprint   CTRL crouch   SPACE jump\nMouse look   ESC return to lobby",
-                pos=(0, -0.88), scale=0.042, fg=self.WHITE, align=TextNode.ACenter,
+                text="WASD move   SHIFT sprint   CTRL crouch   SPACE jump\nType target number, ENTER confirm, BACKSPACE edit, ESC cancel",
+                pos=(-1.25, 0.91), scale=0.036, fg=self.WHITE, align=TextNode.ALeft,
                 shadow=(0, 0, 0, 0.8), mayChange=True,
             )
+            self._input_hud = OnscreenText(text="", pos=(0, -0.79), scale=0.06,
+                                            fg=(1, 0.82, 0.38, 1), align=TextNode.ACenter,
+                                            shadow=(0, 0, 0, 0.9), mayChange=True)
+            self._score_hud = OnscreenText(text="", pos=(0.93, 0.91), scale=0.045,
+                                            fg=self.WHITE, align=TextNode.ARight,
+                                            shadow=(0, 0, 0, 0.9), mayChange=True)
+            self._reticle = OnscreenText(text="+", pos=(0, -0.02), scale=0.035,
+                                          fg=(1, 1, 1, 0.8), align=TextNode.ACenter,
+                                          mayChange=False)
             self._pointer_center()
             props = WindowProperties()
             props.setCursorHidden(True)
@@ -469,32 +599,53 @@ def main() -> int:
             # Pallet stacks add low cover beside the main aisles.
             for x, y in [(-2.2, -13), (2.2, 13), (-8.2, 7), (8.2, -7)]:
                 self._box("crate stack", (x, y, 0.72), (0.85, 0.85, 0.72), (0.43, 0.29, 0.16, 1))
-            self._make_mannequin("Aoi", "Blue", (1.5, -22))
-            self._make_mannequin("Ren", "Red", (-1.5, 22))
-            self._make_mannequin("Mika", "Red", (1.5, 22))
             self._map_root.flattenStrong()
+            if self._network_match:
+                self._apply_network_snapshot(self._network_snapshot)
+            else:
+                self._make_mannequin("Aoi", "Blue", (1.5, -22), "dummy-blue")
+                self._make_mannequin("Ren", "Red", (-1.5, 22), "dummy-red-1")
+                self._make_mannequin("Mika", "Red", (1.5, 22), "dummy-red-2")
 
-        def _make_mannequin(self, name: str, team: str, position: tuple[float, float]) -> None:
-            x, y = position
+        def _make_mannequin(self, name: str, team: str, position: tuple[float, float],
+                            player_id: str, heading: float = 0.0, alive: bool = True):
             color = (0.18, 0.42, 0.90, 1) if team == "Blue" else (0.82, 0.20, 0.18, 1)
             trim = (0.76, 0.84, 0.91, 1)
-            self._box(f"{team} torso", (x, y, 1.22), (0.34, 0.23, 0.48), color, solid=False)
-            self._box(f"{team} head", (x, y, 1.93), (0.24, 0.23, 0.25), trim, solid=False)
-            self._box(f"{team} left arm", (x - 0.45, y, 1.23), (0.13, 0.20, 0.42), color, solid=False)
-            self._box(f"{team} right arm", (x + 0.45, y, 1.23), (0.13, 0.20, 0.42), color, solid=False)
-            self._box(f"{team} left leg", (x - 0.18, y, 0.43), (0.14, 0.19, 0.40), (0.16, 0.19, 0.23, 1), solid=False)
-            self._box(f"{team} right leg", (x + 0.18, y, 0.43), (0.14, 0.19, 0.40), (0.16, 0.19, 0.23, 1), solid=False)
+            root = self._map_root.attachNewNode(f"player-{player_id}")
+            root.setPos(position[0], position[1], 0)
+            root.setH(heading)
+            self._box(f"{team} torso", (0, 0, 1.22), (0.34, 0.23, 0.48), color, solid=False, parent=root)
+            self._box(f"{team} head", (0, 0, 1.93), (0.24, 0.23, 0.25), trim, solid=False, parent=root)
+            self._box(f"{team} left arm", (-0.45, 0, 1.23), (0.13, 0.20, 0.42), color, solid=False, parent=root)
+            self._box(f"{team} right arm", (0.45, 0, 1.23), (0.13, 0.20, 0.42), color, solid=False, parent=root)
+            leg_color = (0.16, 0.19, 0.23, 1)
+            self._box(f"{team} left leg", (-0.18, 0, 0.43), (0.14, 0.19, 0.40), leg_color, solid=False, parent=root)
+            self._box(f"{team} right leg", (0.18, 0, 0.43), (0.14, 0.19, 0.40), leg_color, solid=False, parent=root)
             name_node = TextNode(f"name-{name}")
             name_node.setText(name)
             name_node.setTextColor(0.90, 0.96, 1, 1)
             name_node.setAlign(TextNode.ACenter)
-            name_path = self._map_root.attachNewNode(name_node)
-            name_path.setPos(x, y, 2.48)
+            name_path = root.attachNewNode(name_node)
+            name_path.setPos(0, 0, 2.48)
             name_path.setScale(0.42)
             name_path.setBillboardPointEye()
-            self._mannequins.append((x, y, name_path))
+            number_node = TextNode(f"number-{player_id}")
+            number_node.setText("")
+            number_node.setTextColor(1.0, 0.91, 0.35, 1)
+            number_node.setAlign(TextNode.ACenter)
+            number_path = root.attachNewNode(number_node)
+            number_path.setPos(0, -0.25, 1.96)
+            number_path.setScale(0.52)
+            number_path.setBillboardPointEye()
+            number_path.hide()
+            if not alive:
+                root.setColorScale(0.45, 0.45, 0.48, 0.75)
+            avatar = {"id": player_id, "team": team, "root": root, "name": name_path,
+                      "number": number_path, "alive": alive, "position": position}
+            self._mannequins.append(avatar)
+            return avatar
 
-        def _box(self, name, pos, half_extents, color, solid: bool = True) -> None:
+        def _box(self, name, pos, half_extents, color, solid: bool = True, parent=None) -> None:
             vertex_data = GeomVertexData(name, GeomVertexFormat.getV3c4(), Geom.UHStatic)
             vertices = GeomVertexWriter(vertex_data, "vertex")
             colors = GeomVertexWriter(vertex_data, "color")
@@ -519,7 +670,7 @@ def main() -> int:
             mesh.addPrimitive(triangles)
             geom_node = GeomNode(name)
             geom_node.addGeom(mesh)
-            model = NodePath(self._map_root.attachNewNode(geom_node))
+            model = NodePath((parent or self._map_root).attachNewNode(geom_node))
             model.setPos(*pos)
             model.setScale(*half_extents)
             model.setColor(*color)
@@ -527,7 +678,7 @@ def main() -> int:
             model.setTwoSided(True)
             if solid:
                 model.setTag("solid", "1")
-            if solid and name not in ("concrete floor", "ceiling"):
+            if solid and parent is None and name not in ("concrete floor", "ceiling"):
                 self._solids.append((pos[0], pos[1], half_extents[0], half_extents[1], pos[2], half_extents[2]))
 
         def _pointer_center(self) -> None:
@@ -554,7 +705,7 @@ def main() -> int:
             forward = float("w" in self._movement) - float("s" in self._movement)
             strafe = float("d" in self._movement) - float("a" in self._movement)
             length = max(1.0, (forward * forward + strafe * strafe) ** 0.5)
-            speed = 9.0 if "shift" in self._movement else 3.2 if "control" in self._movement else 5.6
+            speed = 9.0 if "shift" in self._movement and "control" not in self._movement else 3.2 if "control" in self._movement else 5.6
             heading = self._yaw * 3.141592653589793 / 180
             dx = (strafe * math.cos(heading) + forward * math.sin(heading)) / length
             dy = (-strafe * math.sin(heading) + forward * math.cos(heading)) / length
@@ -574,8 +725,37 @@ def main() -> int:
                 self._vertical_speed = 0.0
             pos.z = next_z
             self.camera.setPos(self._map_root, pos)
+            if self._network_match:
+                self._network_accumulator += dt
+                if self._network_accumulator >= 0.1:
+                    self._network_accumulator = 0.0
+                    try:
+                        response = self.net_client.request(
+                            "sync", x=float(pos.x), y=float(pos.y), z=float(pos.z),
+                            heading=float(self._yaw), pitch=float(self._pitch),
+                            crouched="control" in self._movement,
+                            sprinting="shift" in self._movement,
+                        )
+                        snapshot = response["snapshot"]
+                        self._apply_network_snapshot(snapshot)
+                        if snapshot["phase"] == "finished":
+                            self.exit_map_preview()
+                            self.show_server_result(snapshot)
+                            return task.done
+                        own = next((p for p in snapshot["players"] if p["id"] == self.player_id), None)
+                        if own:
+                            if not response["accepted"]:
+                                self.camera.setPos(self._map_root, own["x"], own["y"], own["z"])
+                            self._yaw = own["heading"]
+                            self._pitch = own["pitch"]
+                    except (OSError, RuntimeError) as exc:
+                        self._map_hud.setText(f"NETWORK LOST: {str(exc)[:60]}\nESC returns to match lobby")
+            if self._input_feedback_until and time.monotonic() >= self._input_feedback_until:
+                self._input_hud.setText("")
+                self._input_feedback_until = 0.0
             stance = "CROUCH" if "control" in self._movement else "STAND"
-            self._map_hud.setText(f"WAREHOUSE MAP PREVIEW   |   {stance}\nWASD move   SHIFT sprint   CTRL crouch   SPACE jump\nMouse look   ESC return to lobby")
+            if not self._network_match:
+                self._map_hud.setText(f"WAREHOUSE MAP PREVIEW   |   {stance}\nWASD move   SHIFT sprint   CTRL crouch   SPACE jump\nMouse look   ESC return to lobby")
             return task.cont
 
         def _walkable(self, x: float, y: float) -> bool:
@@ -587,8 +767,8 @@ def main() -> int:
                 if abs(x - cx) < sx + radius and abs(y - cy) < sy + radius:
                     if cz - sz < 2.0 and cz + sz > 0:
                         return False
-            for cx, cy, _nameplate in self._mannequins:
-                if (x - cx) ** 2 + (y - cy) ** 2 < (radius + 0.40) ** 2:
+            for avatar in self._mannequins:
+                if avatar["alive"] and (x - avatar["position"][0]) ** 2 + (y - avatar["position"][1]) ** 2 < (radius + 0.40) ** 2:
                     return False
             return True
 
@@ -598,13 +778,22 @@ def main() -> int:
             if self._map_hud:
                 self._map_hud.destroy()
                 self._map_hud = None
+            for hud_name in ("_input_hud", "_score_hud", "_reticle"):
+                hud = getattr(self, hud_name)
+                if hud:
+                    hud.destroy()
+                    setattr(self, hud_name, None)
             if self._map_root:
                 self._map_root.removeNode()
                 self._map_root = None
             self._solids.clear()
             self._mannequins.clear()
+            self._remote_avatars.clear()
+            self._network_snapshot = None
+            self._network_match = False
             self.camera.reparentTo(self.render)
             self.camera.setPos(0, 0, 0)
+            self.camLens.setFov(40, 30)
             props = WindowProperties()
             props.setCursorHidden(False)
             props.setMouseMode(WindowProperties.M_absolute)
@@ -627,8 +816,12 @@ def main() -> int:
                     self._countdown_task = None
                 self.show_lobby()
             elif self.screen == "map":
+                was_network_match = self._network_match
                 self.exit_map_preview()
-                self.show_lobby()
+                if was_network_match:
+                    self.show_server_match()
+                else:
+                    self.show_lobby()
             else:
                 self.show_title()
 
