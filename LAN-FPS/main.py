@@ -5,11 +5,13 @@ from __future__ import annotations
 import logging
 import math
 import sys
+import time
 from dataclasses import replace
 
 from panda3d.core import loadPrcFileData
 
 from config import Settings, load_settings, save_settings
+from networking import LANClient, RoomService, discover_rooms
 
 
 def configure_engine(settings: Settings) -> None:
@@ -68,6 +70,13 @@ def main() -> int:
             self._map_hud = None
             self._solids = []
             self._mannequins = []
+            self.room_service = None
+            self.net_client = None
+            self.is_host = False
+            self.player_id = None
+            self._last_room_signature = None
+            self._network_error = ""
+            self._next_room_poll = 0.0
             self.accept("escape", self.go_back)
             self.accept("f11", self.toggle_fullscreen)
             self.accept("window-event", self.on_window_event)
@@ -75,6 +84,7 @@ def main() -> int:
                 self.accept(key, self.set_movement, [key, True])
                 self.accept(f"{key}-up", self.set_movement, [key, False])
             self.accept("space", self.jump)
+            self.taskMgr.add(self.poll_network, "network-room-poll")
             self.show_title()
 
         def clear_panel(self) -> None:
@@ -136,6 +146,7 @@ def main() -> int:
             )
 
         def show_title(self) -> None:
+            self.release_room()
             self.screen = "title"
             self.new_panel("WAREHOUSE\nNUMBERS FPS", "LAN TEAM DEATHMATCH")
             self.label(f"Player: {self.current_settings.display_name}", 0.2, color=self.BLUE)
@@ -180,6 +191,18 @@ def main() -> int:
 
         def create_room(self) -> None:
             self.room_code = self.make_room_code()
+            try:
+                self.room_service = RoomService(self.current_settings.display_name, self.room_code)
+                host, port = self.room_service.address
+                self.net_client = LANClient("127.0.0.1", port, token=self.room_service.host_token)
+                self.player_id = self.room_service.host_id
+                self.is_host = True
+                self._network_error = ""
+            except OSError as exc:
+                logging.exception("Could not start LAN room")
+                self.room_service = None
+                self.net_client = None
+                self._network_error = f"Could not host room: {exc}"
             self.show_lobby()
 
         @staticmethod
@@ -203,42 +226,104 @@ def main() -> int:
                 frameColor=(0.09, 0.14, 0.18, 1),
                 text_fg=self.WHITE,
             )
-            self.label("LAN ROOM SEARCH", -0.07, color=self.BLUE)
-            self.label("Room discovery will be available when networking is implemented.", -0.18, 0.027, self.MUTED)
-            self.button("CONNECT (PREVIEW)", -0.36, self.join_preview)
+            self.button("SEARCH LAN ROOMS", -0.06, self.join_preview)
+            self.label("Or enter a host IP, IP:port, or 6-character room code above.", -0.18, 0.027, self.MUTED)
+            self.button("CONNECT", -0.36, self.join_preview)
             self.button("BACK", -0.55, self.show_title)
 
         def join_preview(self) -> None:
             value = self.join_entry.get().strip().upper()
-            if not value:
-                self.label("Enter a room code or IP address", -0.70, 0.025, (1, 0.47, 0.35, 1))
-                return
-            self.room_code = value if len(value) == 6 else "PREVIEW"
-            self.show_lobby(joining=True)
+            try:
+                if not value:
+                    rooms = discover_rooms(timeout=0.8)
+                elif len(value) == 6 and all(ch in "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" for ch in value):
+                    rooms = discover_rooms(timeout=0.8, room_code=value)
+                else:
+                    endpoint = value
+                    port = 47653
+                    if ":" in endpoint:
+                        endpoint, raw_port = endpoint.rsplit(":", 1)
+                        port = int(raw_port)
+                    rooms = [{"host": endpoint.lower(), "port": port, "room_code": ""}]
+                if not rooms:
+                    self.label("No LAN room found. Check the host IP and Windows Firewall.", -0.70, 0.024, (1, 0.47, 0.35, 1))
+                    return
+                room = rooms[0]
+                self.net_client = LANClient(room["host"], room["port"], timeout=3.0)
+                joined = self.net_client.join(self.current_settings.display_name, "Red")
+                self.player_id = joined["player_id"]
+                self.team = joined["team"]
+                self.room_code = room.get("room_code", "")
+                self.is_host = False
+                self._network_error = ""
+                self.show_lobby(joining=True)
+            except (OSError, ValueError, RuntimeError) as exc:
+                logging.info("Room connection failed: %s", exc)
+                self._network_error = str(exc)
+                self.label(f"Connection failed: {self._network_error[:70]}", -0.70, 0.022, (1, 0.47, 0.35, 1))
 
         def show_lobby(self, joining: bool = False) -> None:
             self.screen = "lobby"
-            self.new_panel("ROOM LOBBY", "Preview lobby  |  other players and network are not connected")
+            response = None
+            if self.net_client:
+                try:
+                    response = self.net_client.request("snapshot")
+                    self.room_code = response.get("room_code", self.room_code)
+                    self._network_error = ""
+                except (OSError, RuntimeError) as exc:
+                    self._network_error = str(exc)
+            self.new_panel("ROOM LOBBY", "Host-authoritative LAN lobby" if response else "Room is unavailable" if self.net_client else "Room server did not start")
+            if self._network_error:
+                self.label(f"Network: {self._network_error[:60]}", 0.40, 0.023, (1, 0.47, 0.35, 1))
             self.label(f"ROOM CODE  {self.room_code or '------'}", 0.31, 0.045, self.BLUE)
-            self.label("PLAYERS", 0.16, 0.035, self.MUTED, x=-0.46)
-            self.label(f"{self.current_settings.display_name}  |  {self.team} Team  |  Host", 0.05, 0.032, x=-0.18)
-            self.label("Team Blue", -0.12, 0.038, (0.32, 0.66, 1, 1), x=-0.47)
-            self.label("Team Red", -0.12, 0.038, (1, 0.4, 0.36, 1), x=0.47)
+            if self.room_service:
+                self.label(f"TCP port {self.room_service.address[1]}  |  share host IP with players", 0.23, 0.023, self.MUTED)
+            players = response["snapshot"]["players"] if response else []
+            if not players and not self.net_client:
+                players = [{"id": "local", "name": self.current_settings.display_name,
+                            "team": self.team, "alive": True}]
+            self.label("BLUE TEAM", 0.12, 0.032, (0.32, 0.66, 1, 1), x=-0.47)
+            self.label("RED TEAM", 0.12, 0.032, (1, 0.4, 0.36, 1), x=0.47)
+            blue = [p for p in players if p["team"] == "Blue"]
+            red = [p for p in players if p["team"] == "Red"]
+            for index in range(4):
+                y = 0.02 - index * 0.085
+                if index < len(blue):
+                    p = blue[index]
+                    ready = (response or {}).get("ready", {}).get(p["id"], False)
+                    self.label(f"{p['name']}  {'READY' if ready else 'NOT READY'}", y, 0.025, self.WHITE, x=-0.47)
+                if index < len(red):
+                    p = red[index]
+                    ready = (response or {}).get("ready", {}).get(p["id"], False)
+                    self.label(f"{p['name']}  {'READY' if ready else 'NOT READY'}", y, 0.025, self.WHITE, x=0.47)
             self.button("JOIN BLUE", -0.27, lambda: self.set_team("Blue"), x=-0.47, width=0.33)
             self.button("JOIN RED", -0.27, lambda: self.set_team("Red"), x=0.47, width=0.33)
             self.button("READY" if not self.ready else "CANCEL READY", -0.49, self.toggle_ready)
             self.button("ENTER WAREHOUSE PREVIEW", -0.64, self.enter_map_preview)
-            self.button("START MATCH PREVIEW", -0.46, self.start_countdown, x=0.68, width=0.23)
-            self.label("Local map preview. Match start is a UI flow only.", -0.78, 0.023, self.MUTED)
+            if self.is_host and blue and red:
+                self.button("START MATCH", -0.49, self.start_countdown, x=0.68, width=0.23)
+            elif self.is_host:
+                self.label("Both teams need at least one player to start.", -0.49, 0.022, self.MUTED, x=0.68)
+            self._last_room_signature = tuple((p["id"], p["team"], (response or {}).get("ready", {}).get(p["id"], False)) for p in players)
             if joining:
-                self.label("Local preview joined as a new participant.", 0.42, 0.025, self.MUTED)
+                self.label("Connected to the room host.", 0.42, 0.025, self.MUTED)
 
         def set_team(self, team: str) -> None:
-            self.team = team
+            try:
+                if self.net_client:
+                    self.net_client.request("set_team", team=team)
+                self.team = team
+            except (OSError, RuntimeError) as exc:
+                self._network_error = str(exc)
             self.show_lobby()
 
         def toggle_ready(self) -> None:
             self.ready = not self.ready
+            try:
+                if self.net_client:
+                    self.net_client.request("set_ready", ready=self.ready)
+            except (OSError, RuntimeError) as exc:
+                self._network_error = str(exc)
             self.show_lobby()
 
         def start_countdown(self) -> None:
@@ -255,18 +340,64 @@ def main() -> int:
                 self.new_panel(str(self._countdown_value), "Match controls are disabled during countdown")
                 return task.again
             self.new_panel("START!", "Screen flow preview")
+            try:
+                if self.net_client and self.is_host:
+                    self.net_client.request("start")
+            except (OSError, RuntimeError) as exc:
+                self._network_error = str(exc)
+                self.show_lobby()
+                return task.done
             self._countdown_task = self.taskMgr.doMethodLater(1, self.show_preview_result, "match-preview-start")
             return task.done
 
         def show_preview_result(self, task):
-            self.screen = "result"
-            self.new_panel("MATCH RESULT", "Preview result only  |  no match has been played")
-            self.label("DRAW", 0.20, 0.085, self.BLUE)
-            self.label("Blue  0          0  Red", 0.00, 0.045)
-            self.label("K / D statistics will appear here.", -0.18, 0.03, self.MUTED)
-            self.button("RETURN TO LOBBY", -0.43, self.return_to_lobby)
-            self.button("CLOSE ROOM", -0.61, self.show_title)
+            if self.net_client:
+                self.show_server_match()
+            else:
+                self.show_lobby()
             return task.done
+
+        def show_server_match(self) -> None:
+            try:
+                snapshot = self.net_client.request("snapshot")["snapshot"]
+            except (OSError, RuntimeError) as exc:
+                self._network_error = str(exc)
+                self.show_lobby()
+                return
+            self.screen = "server_match"
+            self.new_panel("MATCH RULES ACTIVE", "Host server started the authoritative match state")
+            self.label(f"BLUE  {snapshot['score']['Blue']}     :     {snapshot['score']['Red']}  RED", 0.14, 0.052, self.BLUE)
+            self.label("Movement and combat are not yet connected to the match server.", -0.05, 0.027, self.MUTED)
+            self.button("CLOSE ROOM / RETURN TO TITLE", -0.43, self.show_title)
+
+        def poll_network(self, task):
+            now = time.monotonic()
+            if self.net_client and self.screen in ("lobby", "server_match") and now >= self._next_room_poll:
+                self._next_room_poll = now + 0.5
+                try:
+                    response = self.net_client.request("snapshot")
+                    phase = response["snapshot"]["phase"]
+                    if phase == "playing" and self.screen == "lobby":
+                        self.show_server_match()
+                    elif phase == "finished" and self.screen == "server_match":
+                        self.show_server_result(response["snapshot"])
+                    elif phase == "lobby" and self.screen == "lobby":
+                        players = response["snapshot"]["players"]
+                        signature = tuple((p["id"], p["team"], response["ready"].get(p["id"], False)) for p in players)
+                        if signature != self._last_room_signature:
+                            self.show_lobby()
+                except (OSError, RuntimeError):
+                    pass
+            return task.again
+
+        def show_server_result(self, snapshot) -> None:
+            self.screen = "result"
+            headline = "DRAW" if snapshot["draw"] else f"{snapshot['winner']} TEAM WINS"
+            self.new_panel("MATCH RESULT", "Authoritative result from room host")
+            self.label(headline, 0.20, 0.07, self.BLUE)
+            self.label(f"Blue  {snapshot['score']['Blue']}          {snapshot['score']['Red']}  Red", 0.0, 0.045)
+            self.label(f"Reason: {snapshot['finish_reason']}", -0.18, 0.03, self.MUTED)
+            self.button("CLOSE ROOM / RETURN TO TITLE", -0.43, self.show_title)
 
         def return_to_lobby(self) -> None:
             self.ready = False
@@ -500,6 +631,20 @@ def main() -> int:
                 self.show_lobby()
             else:
                 self.show_title()
+
+        def release_room(self) -> None:
+            if self.net_client and not self.is_host:
+                try:
+                    self.net_client.request("leave")
+                except (OSError, RuntimeError):
+                    pass
+            if self.room_service:
+                self.room_service.close()
+            self.net_client = None
+            self.room_service = None
+            self.player_id = None
+            self.is_host = False
+            self.ready = False
 
         def toggle_fullscreen(self) -> None:
             if not self.win:
